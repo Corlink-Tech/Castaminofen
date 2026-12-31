@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import type { IncomingMessage } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
-import { collectResponseBody, createPinnedLookup, isBlockedIp, validatePublicHttpUrl } from './secure-http';
+import { collectResponseBody, createPinnedLookup, isBlockedIp, selectSafeAddress, validatePublicHttpUrl } from './secure-http';
 
 describe('secure HTTP validation', () => {
   it('rejects private and link-local IP addresses', () => {
@@ -44,4 +44,35 @@ describe('secure HTTP validation', () => {
     const response = Readable.from([Buffer.alloc(11)]) as unknown as IncomingMessage;
     await expect(collectResponseBody(response, 10)).rejects.toThrow('maximum size');
   });
+
+  it('prefers IPv4 when DNS returns both public IPv6 and IPv4 addresses', () => {
+    expect(selectSafeAddress([
+      { address: '2606:4700:4700::1111', family: 6 },
+      { address: '93.184.216.34', family: 4 }
+    ])).toEqual({
+      address: '93.184.216.34',
+      family: 4
+    });
+  });
+
+  it('uses IPv6 when it is the only safe DNS result', () => {
+    expect(selectSafeAddress([
+      { address: '2606:4700:4700::1111', family: 6 }
+    ])).toEqual({
+      address: '2606:4700:4700::1111',
+      family: 6
+    });
+  });
+
+  it('rejects mixed public and private DNS answers', () => {
+    expect(() => selectSafeAddress([
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.0.0.5', family: 4 }
+    ])).toThrow('blocked IP address');
+  });
+
+  it('rejects an empty DNS result', () => {
+    expect(() => selectSafeAddress([])).toThrow('did not resolve');
+  });
+
 });

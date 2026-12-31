@@ -113,19 +113,54 @@ export function validatePublicHttpUrl(value: string): URL {
   return url;
 }
 
+export function selectSafeAddress(
+  addresses: dns.LookupAddress[]
+): { address: string; family: 4 | 6 } {
+  if (addresses.length === 0) {
+    throw new Error('URL hostname did not resolve');
+  }
+
+  // Reject the entire DNS answer if any address is private or reserved.
+  if (addresses.some((item) => isBlockedIp(item.address))) {
+    throw new Error('URL resolves to a blocked IP address');
+  }
+
+  // Prefer IPv4 where available, while retaining IPv6 support.
+  const selected = addresses.find((item) => item.family === 4) ?? addresses[0];
+
+  if (!selected) {
+    throw new Error('URL hostname did not resolve');
+  }
+
+  return {
+    address: selected.address,
+    family: selected.family === 6 ? 6 : 4
+  };
+}
+
 async function resolveAndValidate(hostname: string): Promise<{ address: string; family: 4 | 6 }> {
   const normalizedHostname = hostname.replace(/^\[|\]$/g, '');
   const directVersion = isIP(normalizedHostname);
+
   if (directVersion) {
-    if (isBlockedIp(normalizedHostname)) throw new Error('URL resolves to a blocked IP address');
-    return { address: normalizedHostname, family: directVersion === 6 ? 6 : 4 };
+    if (isBlockedIp(normalizedHostname)) {
+      throw new Error('URL resolves to a blocked IP address');
+    }
+
+    return {
+      address: normalizedHostname,
+      family: directVersion === 6 ? 6 : 4
+    };
   }
+
   const addresses = await new Promise<dns.LookupAddress[]>((resolve, reject) => {
-    dns.lookup(normalizedHostname, { all: true, verbatim: true }, (error, result) => error ? reject(error) : resolve(result));
+    dns.lookup(normalizedHostname, { all: true, verbatim: true }, (error, result) => {
+      if (error) reject(error);
+      else resolve(result);
+    });
   });
-  const safe = addresses.find((item) => !isBlockedIp(item.address));
-  if (!safe) throw new Error('URL resolves to a blocked IP address');
-  return { address: safe.address, family: safe.family === 6 ? 6 : 4 };
+
+  return selectSafeAddress(addresses);
 }
 
 export function createPinnedLookup(address: string, family: 4 | 6): NonNullable<http.RequestOptions['lookup']> {
@@ -140,15 +175,48 @@ export function createPinnedLookup(address: string, family: 4 | 6): NonNullable<
 
 function requestOnce(url: URL, options: SafeHttpOptions): Promise<SafeHttpResponse> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+
+    const cleanup = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error instanceof Error ? error : new Error('HTTP request failed'));
+    };
+
+    const succeed = (response: SafeHttpResponse): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(response);
+    };
+
     void resolveAndValidate(url.hostname).then(({ address, family }) => {
+      if (settled) return;
+
       const timeoutMs = Number.isFinite(options.timeoutMs) && (options.timeoutMs ?? 0) > 0
         ? options.timeoutMs!
         : 20_000;
+
       const maxBytes = Number.isFinite(options.maxResponseBytes) && (options.maxResponseBytes ?? 0) > 0
         ? options.maxResponseBytes!
         : 20 * 1024 * 1024;
+
       const hostname = url.hostname.replace(/^\[|\]$/g, '');
-      const headers = { ...options.headers, 'accept-encoding': 'identity', host: url.host };
+      const headers = {
+        ...options.headers,
+        'accept-encoding': 'identity',
+        host: url.host
+      };
+
       const requestOptions: http.RequestOptions = {
         protocol: url.protocol,
         hostname,
@@ -158,42 +226,65 @@ function requestOnce(url: URL, options: SafeHttpOptions): Promise<SafeHttpRespon
         headers,
         lookup: createPinnedLookup(address, family)
       };
-      if (url.protocol === 'https:') {
+
+      // SNI is used for DNS hostnames, not IP literals.
+      if (url.protocol === 'https:' && !isIP(hostname)) {
         (requestOptions as https.RequestOptions).servername = hostname;
       }
-      const request = url.protocol === 'https:' ? https.request(requestOptions, onResponse) : http.request(requestOptions, onResponse);
-      const timer = setTimeout(() => request.destroy(new Error('HTTP request timed out')), timeoutMs);
-      request.once('error', (error) => {
-        clearTimeout(timer);
-        reject(error);
+
+      const request = url.protocol === 'https:'
+        ? https.request(requestOptions, onResponse)
+        : http.request(requestOptions, onResponse);
+
+      timer = setTimeout(() => {
+        const error = new Error('HTTP request timed out');
+        fail(error);
+        request.destroy(error);
+      }, timeoutMs);
+
+      request.once('error', fail);
+
+      // Explicitly handle TLS/socket errors as well as request errors.
+      request.once('socket', (socket) => {
+        socket.once('error', fail);
       });
+
       request.end();
 
       function onResponse(response: http.IncomingMessage): void {
-        const contentLength = Number(response.headers['content-length']);
-        if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-          response.destroy(new Error('HTTP response exceeds maximum size'));
+        if (settled) {
+          response.destroy();
           return;
         }
-        collectResponseBody(response, maxBytes).then((body) => {
-          clearTimeout(timer);
+
+        const contentLength = Number(response.headers['content-length']);
+
+        if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+          fail(new Error('HTTP response exceeds maximum size'));
+          response.destroy();
+          return;
+        }
+
+        void collectResponseBody(response, maxBytes).then((body) => {
           const responseHeaders: Record<string, string> = {};
+
           for (const [key, value] of Object.entries(response.headers)) {
-            if (typeof value === 'string') responseHeaders[key] = value;
-            else if (Array.isArray(value)) responseHeaders[key] = value.join(', ');
+            if (typeof value === 'string') {
+              responseHeaders[key] = value;
+            } else if (Array.isArray(value)) {
+              responseHeaders[key] = value.join(', ');
+            }
           }
-          resolve({
+
+          succeed({
             url: url.toString(),
             status: response.statusCode ?? 0,
             headers: responseHeaders,
             body
           });
-        }).catch((error: unknown) => {
-          clearTimeout(timer);
-          reject(error instanceof Error ? error : new Error('HTTP response failed'));
-        });
+        }).catch(fail);
       }
-    }).catch(reject);
+    }).catch(fail);
   });
 }
 
