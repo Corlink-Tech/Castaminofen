@@ -55,7 +55,8 @@
     "explore-player:verify": "node scripts/verify-explore-player-layout.mjs",
     "social-detail-ui:verify": "node scripts/verify-social-detail-ui.mjs",
     "episode-community:verify": "node scripts/verify-episode-community-tabs.mjs",
-    "responsive-community-widgets:verify": "node scripts/verify-responsive-community-widgets.mjs"
+    "responsive-community-widgets:verify": "node scripts/verify-responsive-community-widgets.mjs",
+    "desktop-experience:verify": "node scripts/verify-desktop-experience.mjs"
   },
   "devDependencies": {
     "prettier": "3.6.2",

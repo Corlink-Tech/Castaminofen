@@ -40,6 +40,7 @@ jobs:
       - run: node scripts/verify-audio-experience.mjs
       - run: node scripts/verify-audio-social.mjs
       - run: node scripts/verify-production-hardening.mjs
+      - run: node scripts/verify-desktop-experience.mjs
       - run: pnpm --filter @castaminofen/api exec prisma validate
       - run: pnpm lint
       - run: pnpm typecheck
