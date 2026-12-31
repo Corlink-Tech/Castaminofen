@@ -3,12 +3,14 @@
 import { create } from 'zustand';
 import { authenticatedRequest } from '@/lib/auth-api';
 import { useAuthStore } from '@/lib/auth-store';
-import { isEpisodeAvailableOffline } from '@/lib/offline-audio';
+import { getOfflineAudioUrl, isEpisodeAvailableOffline } from '@/lib/offline-audio';
 import { resolveNextIndex, resolvePrevIndex, shuffleKeepingCurrent, type RepeatMode } from '@/lib/player-queue';
 import { getContinuousListenDelta, getResumePosition } from '@/lib/player-progress';
 
 const API = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api/v1').replace(/\/$/, '');
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+const LOCAL_PROGRESS_KEY = 'castaminofen.playerProgress.v1';
+const PLAYER_STATE_KEY = 'castaminofen.playerState.v1';
 
 export type PlayerStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'buffering' | 'ended' | 'error';
 
@@ -57,6 +59,7 @@ type PlayerActions = {
   loadTrack: (track: PlayerTrack, options?: { autoplay?: boolean; queue?: PlayerTrack[]; startAtSeconds?: number }) => Promise<void>;
   playById: (episodeId: string, hint?: Partial<PlayerTrack>) => Promise<void>;
   syncCurrentProgress: () => Promise<void>;
+  restorePersistedState: () => Promise<void>;
   setExpanded: (expanded: boolean) => void;
   dismiss: () => void;
   setRepeat: (repeat: RepeatMode) => void;
@@ -94,7 +97,38 @@ function getAudio(): HTMLAudioElement | null {
     audio = new Audio();
     audio.preload = 'metadata';
   }
+
   return audio;
+}
+
+type LocalProgressSnapshot = { positionSeconds: number; durationSeconds?: number; updatedAt?: string };
+
+function readLocalProgressSnapshot(episodeId: string): LocalProgressSnapshot | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const value = JSON.parse(localStorage.getItem(LOCAL_PROGRESS_KEY) ?? '{}') as Record<string, LocalProgressSnapshot>;
+    const snapshot = value[episodeId];
+    return snapshot && typeof snapshot.positionSeconds === 'number' && Number.isFinite(snapshot.positionSeconds)
+      ? { ...snapshot, positionSeconds: Math.max(0, snapshot.positionSeconds) }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLocalProgress(episodeId: string): number {
+  return readLocalProgressSnapshot(episodeId)?.positionSeconds ?? 0;
+}
+
+function writeLocalProgress(episodeId: string, positionSeconds: number, durationSeconds?: number): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const value = JSON.parse(localStorage.getItem(LOCAL_PROGRESS_KEY) ?? '{}') as Record<string, unknown>;
+    value[episodeId] = { positionSeconds, durationSeconds, updatedAt: new Date().toISOString() };
+    localStorage.setItem(LOCAL_PROGRESS_KEY, JSON.stringify(value));
+  } catch {
+    // Playback remains usable when local progress storage is unavailable.
+  }
 }
 
 function persistPrefs(partial: { volume?: number; playbackRate?: number; repeat?: RepeatMode }) {
@@ -125,11 +159,67 @@ function readPrefs() {
   }
 }
 
+type PersistedPlayerState = {
+    track: PlayerTrack | null;
+    queue: PlayerTrack[];
+    queueIndex: number;
+    currentTime: number;
+    repeat: RepeatMode;
+    shuffle: boolean;
+    playbackRate: number;
+};
+
+function isPlayerTrack(value: unknown): value is PlayerTrack {
+    if (!value || typeof value !== 'object') return false;
+    const track = value as Partial<PlayerTrack>;
+    return typeof track.id === 'string' && typeof track.title === 'string'
+      && typeof track.podcastTitle === 'string' && typeof track.podcastSlug === 'string'
+      && typeof track.audioUrl === 'string';
+}
+
+function readPersistedPlayerState(): PersistedPlayerState | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(PLAYER_STATE_KEY) ?? 'null') as Partial<PersistedPlayerState> | null;
+      if (!parsed || !isPlayerTrack(parsed.track)) return null;
+      const queue = Array.isArray(parsed.queue) ? parsed.queue.filter(isPlayerTrack) : [];
+      return {
+        track: parsed.track,
+        queue: queue.some((item) => item.id === parsed.track?.id) ? queue : [parsed.track, ...queue],
+        queueIndex: typeof parsed.queueIndex === 'number' && Number.isFinite(parsed.queueIndex) ? Math.max(0, Math.floor(parsed.queueIndex)) : 0,
+        currentTime: typeof parsed.currentTime === 'number' && Number.isFinite(parsed.currentTime) ? Math.max(0, parsed.currentTime) : 0,
+        repeat: parsed.repeat === 'one' || parsed.repeat === 'all' ? parsed.repeat : 'off',
+        shuffle: parsed.shuffle === true,
+        playbackRate: typeof parsed.playbackRate === 'number' && Number.isFinite(parsed.playbackRate) ? parsed.playbackRate : 1
+      };
+    } catch {
+      return null;
+}
+  }
+
+function persistPlayerState(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const state = usePlayerStore.getState();
+      localStorage.setItem(PLAYER_STATE_KEY, JSON.stringify({
+        track: state.track,
+        queue: state.queue,
+        queueIndex: state.queueIndex,
+        currentTime: state.currentTime,
+        repeat: state.repeat,
+        shuffle: state.shuffle,
+        playbackRate: state.playbackRate
+      }));
+    } catch {
+      // Playback remains usable when player state storage is unavailable.
+  }
+}
+
 async function saveProgress(force = false): Promise<void> {
   const el = audio;
   const track = usePlayerStore.getState().track;
   const token = useAuthStore.getState().accessToken;
-  if (!el || !track || !token || !Number.isFinite(el.currentTime)) return;
+  if (!el || !track || !Number.isFinite(el.currentTime)) return;
 
   const episodeId = track.id;
   const second = Math.max(0, Math.floor(el.currentTime));
@@ -154,6 +244,11 @@ async function saveProgress(force = false): Promise<void> {
   const listenedToSend = Math.min(60, Math.floor(pendingListened));
   const duration = Number.isFinite(el.duration) ? Math.floor(el.duration) : track.durationSeconds;
   const task = (async () => {
+    writeLocalProgress(episodeId, second, typeof duration === 'number' ? duration : undefined);
+    if (!token) {
+      lastSavedPosition.set(episodeId, second);
+      return;
+    }
     await authenticatedRequest('/listener/progress', {
       method: 'POST',
       body: JSON.stringify({
@@ -178,16 +273,47 @@ async function saveProgress(force = false): Promise<void> {
 
 async function restoreProgress(episodeId: string, fallbackDuration?: number | null): Promise<number> {
   const token = useAuthStore.getState().accessToken;
-  if (!token) return 0;
+  const local = readLocalProgressSnapshot(episodeId);
+  if (!token) return local?.positionSeconds ?? 0;
   try {
     const row = await authenticatedRequest<{
       positionSeconds: number;
       durationSeconds?: number | null;
       completedAt?: string | null;
+      lastPlayedAt?: string | null;
     } | null>(`/listener/progress/${episodeId}`);
+    if (!row) {
+      if (local) {
+        await authenticatedRequest('/listener/progress', {
+          method: 'POST',
+          body: JSON.stringify({
+            episodeId,
+            positionSeconds: local.positionSeconds,
+            ...(local.durationSeconds ? { durationSeconds: local.durationSeconds } : {}),
+            listenedSeconds: 0
+          })
+        });
+        return getResumePosition({ positionSeconds: local.positionSeconds, durationSeconds: local.durationSeconds ?? null }, fallbackDuration);
+      }
+      return 0;
+    }
+    const localAt = local?.updatedAt ? Date.parse(local.updatedAt) : NaN;
+    const serverAt = row.lastPlayedAt ? Date.parse(row.lastPlayedAt) : NaN;
+    if (local && Number.isFinite(localAt) && Number.isFinite(serverAt) && localAt > serverAt) {
+      await authenticatedRequest('/listener/progress', {
+        method: 'POST',
+        body: JSON.stringify({
+          episodeId,
+          positionSeconds: local.positionSeconds,
+          ...(local.durationSeconds ? { durationSeconds: local.durationSeconds } : {}),
+          listenedSeconds: 0
+        })
+      });
+      return getResumePosition({ positionSeconds: local.positionSeconds, durationSeconds: local.durationSeconds ?? null }, fallbackDuration);
+    }
     return getResumePosition(row, fallbackDuration);
   } catch {
-    return 0;
+    return readLocalProgress(episodeId);
   }
 }
 
@@ -199,7 +325,8 @@ function isCurrentAudioSource(el: HTMLAudioElement, track: PlayerTrack | null): 
   if (!track || typeof window === 'undefined') return false;
   try {
     const expected = new URL(track.audioUrl, window.location.href).href;
-    return el.src === expected;
+    const offlineExpected = new URL(getOfflineAudioUrl(track.audioUrl), window.location.href).href;
+    return el.src === expected || el.src === offlineExpected;
   } catch {
     return el.src === track.audioUrl;
   }
@@ -412,22 +539,23 @@ async function fetchPodcastQueue(slug: string, fallback: PlayerTrack): Promise<P
 }
 
 const prefs = typeof window === 'undefined' ? { volume: 1, playbackRate: 1, repeat: 'off' as RepeatMode } : readPrefs();
+const persistedPlayer = typeof window === 'undefined' ? null : readPersistedPlayerState();
 
 export const usePlayerStore = create<PlayerState & PlayerActions>((set, get) => ({
-  track: null,
-  queue: [],
-  queueIndex: 0,
+  track: persistedPlayer?.track ?? null,
+  queue: persistedPlayer?.queue ?? [],
+  queueIndex: persistedPlayer?.queueIndex ?? 0,
   status: 'idle',
-  currentTime: 0,
+  currentTime: persistedPlayer?.currentTime ?? 0,
   duration: 0,
   buffered: 0,
   error: null,
   expanded: false,
   dismissed: false,
   queueOpen: false,
-  repeat: prefs.repeat,
-  shuffle: false,
-  playbackRate: prefs.playbackRate,
+  repeat: persistedPlayer?.repeat ?? prefs.repeat,
+  shuffle: persistedPlayer?.shuffle ?? false,
+  playbackRate: persistedPlayer?.playbackRate ?? prefs.playbackRate,
   volume: prefs.volume,
   muted: false,
   sleepUntil: null,
@@ -553,7 +681,12 @@ export const usePlayerStore = create<PlayerState & PlayerActions>((set, get) => 
     // A cached CORS response is replayed by the service worker for an anonymous media request.
     // Uncached sources retain the browser's default cross-origin media behavior.
     el.crossOrigin = offlineAvailable ? 'anonymous' : null;
-    el.src = track.audioUrl;
+    const offlineUrl = offlineAvailable ? getOfflineAudioUrl(track.audioUrl) : track.audioUrl;
+    if (!offlineAvailable && typeof navigator !== 'undefined' && !navigator.onLine) {
+      set({ status: 'error', error: 'This episode is not available as a complete offline download.' });
+      return;
+    }
+    el.src = offlineUrl;
     el.playbackRate = get().playbackRate;
     el.volume = get().muted ? 0 : get().volume;
     el.load();
@@ -589,6 +722,17 @@ export const usePlayerStore = create<PlayerState & PlayerActions>((set, get) => 
       set({ currentTime: position });
       lastObservedTime.set(track.id, position);
     }
+  },
+  restorePersistedState: async () => {
+    const state = get();
+    if (!state.track) return;
+    writeLocalProgress(state.track.id, state.currentTime, state.duration || state.track.durationSeconds || undefined);
+    const position = await restoreProgress(state.track.id, state.track.durationSeconds);
+    await get().loadTrack(state.track, {
+      queue: state.queue,
+      autoplay: false,
+      startAtSeconds: position
+    });
   },
   playById: async (episodeId, hint) => {
     const lookupGeneration = ++episodeLookupGeneration;
@@ -762,3 +906,4 @@ export const usePlayerStore = create<PlayerState & PlayerActions>((set, get) => 
 }));
 
 export const PLAYBACK_RATES = RATES;
+usePlayerStore.subscribe(() => persistPlayerState());

@@ -1,4 +1,4 @@
-import { useAuthStore, type AuthUser } from './auth-store';
+import { readPersistedOfflineUser, useAuthStore, type AuthUser } from './auth-store';
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api/v1').replace(/\/$/, '');
 
@@ -8,10 +8,24 @@ class ApiRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); this.name = 'ApiRequestError'; }
 }
 
+export class AuthNetworkError extends Error {
+  constructor(message = 'Network unavailable') { super(message); this.name = 'AuthNetworkError'; }
+}
+
+function isNetworkFailure(error: unknown): boolean {
+  return error instanceof AuthNetworkError || error instanceof TypeError
+    || (error instanceof Error && /network|failed to fetch|load failed|offline/i.test(error.message));
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-  const response = await fetch(`${API_BASE}${path}`, { ...init, credentials: 'include', headers });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, { ...init, credentials: 'include', headers });
+  } catch (error) {
+    throw new AuthNetworkError(error instanceof Error ? error.message : 'Network unavailable');
+  }
   const payload = await response.json().catch(() => null) as { data?: T; error?: { message?: string; details?: string[] } } | null;
   if (!response.ok) {
     const message = payload?.error?.details?.join('، ') || payload?.error?.message;
@@ -31,7 +45,7 @@ export async function login(email: string, password: string): Promise<AuthUser> 
   });
   const csrfToken = await fetchCsrfToken();
   useAuthStore.getState().setTokens(result.accessToken, csrfToken);
-  useAuthStore.getState().setUser(result.user);
+  useAuthStore.getState().setOnlineUser(result.user);
   return result.user;
 }
 
@@ -41,7 +55,7 @@ export async function register(email: string, password: string, displayName: str
   });
   const csrfToken = await fetchCsrfToken();
   useAuthStore.getState().setTokens(result.accessToken, csrfToken);
-  useAuthStore.getState().setUser(result.user);
+  useAuthStore.getState().setOnlineUser(result.user);
   return result.user;
 }
 
@@ -53,11 +67,20 @@ export function restoreSession(): Promise<void> {
   try {
     const accessToken = await refreshAccessToken();
     const user = await request<AuthUser>('/auth/me', { headers: { Authorization: `Bearer ${accessToken}` } });
-    useAuthStore.getState().setUser(user);
-  } catch {
-    useAuthStore.getState().clear();
+    useAuthStore.getState().setOnlineUser(user);
+  } catch (error) {
+    const persisted = readPersistedOfflineUser();
+    if (isNetworkFailure(error) || (error instanceof ApiRequestError && [500, 502, 503, 504].includes(error.status))) {
+      if (persisted) useAuthStore.getState().setOfflineRestoredUser(persisted);
+      else useAuthStore.getState().clear();
+    } else if (error instanceof ApiRequestError && (error.status === 401 || error.status === 403)) {
+      useAuthStore.getState().markSessionExpired();
+    } else {
+      useAuthStore.getState().clear();
+    }
   } finally {
     useAuthStore.getState().setInitialized(true);
+    restorePromise = null;
   }
   })();
   return restorePromise;
@@ -114,7 +137,9 @@ export async function authenticatedRequest<T>(path: string, init: RequestInit = 
       const refreshed = await refreshAccessToken();
       return await makeRequest(refreshed);
     } catch (refreshError) {
-      useAuthStore.getState().clear();
+      if (refreshError instanceof ApiRequestError && (refreshError.status === 401 || refreshError.status === 403)) {
+        useAuthStore.getState().markSessionExpired();
+      }
       throw refreshError;
     }
   }
