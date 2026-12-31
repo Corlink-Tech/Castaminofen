@@ -27,4 +27,16 @@ describe('in-memory authentication store', () => {
     expect(useAuthStore.getState().initialized).toBe(true);
     expect(useAuthStore.getState().user).toBeNull();
   });
+
+  it('distinguishes online, offline-restored, and expired session states', () => {
+    const user = { id: 'user_1', email: 'listener@example.com', emailVerifiedAt: null };
+    useAuthStore.getState().setOnlineUser(user);
+    expect(useAuthStore.getState().sessionState).toBe('online_authenticated');
+    useAuthStore.getState().setOfflineRestoredUser(user);
+    expect(useAuthStore.getState().sessionState).toBe('offline_restored');
+    expect(useAuthStore.getState().accessToken).toBeNull();
+    useAuthStore.getState().markSessionExpired();
+    expect(useAuthStore.getState().sessionState).toBe('session_expired');
+    expect(useAuthStore.getState().user).toBeNull();
+  });
 });

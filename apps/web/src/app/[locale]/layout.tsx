@@ -22,6 +22,6 @@ export default async function LocaleLayout({ children, params }: Readonly<{ chil
   setRequestLocale(locale);
   const messages = await getMessages();
   return <html lang={locale} dir={locale === 'fa' ? 'rtl' : 'ltr'} suppressHydrationWarning>
-    <body><ThemeProvider><GlobalTypography/><NextIntlClientProvider messages={messages}><AppShell locale={locale}>{children}</AppShell></NextIntlClientProvider><ServiceWorkerRegister /><AuthSessionBootstrap /></ThemeProvider></body>
+    <body><ThemeProvider><GlobalTypography/><NextIntlClientProvider messages={messages}><AppShell locale={locale}>{children}</AppShell></NextIntlClientProvider><ServiceWorkerRegister /><AuthSessionBootstrap locale={locale} /></ThemeProvider></body>
   </html>;
 }

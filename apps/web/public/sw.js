@@ -3,7 +3,7 @@ const PAGE_CACHE = 'castaminofen-pages-v1';
 const STATIC_CACHE = 'castaminofen-static-v1';
 const AUDIO_CACHE = 'castaminofen-audio-v1';
 const OFFLINE_URL = '/offline.html';
-const OFFLINE_ASSETS = [OFFLINE_URL, '/brand/mascot.png', '/icon-192.png', '/icon-512.png'];
+const OFFLINE_ASSETS = [OFFLINE_URL, '/fa', '/brand/mascot.png', '/icon-192.png', '/icon-512.png'];
 const MAX_AUDIO_BYTES = 250 * 1024 * 1024;
 const urlIsSameOrigin = (value) => { try { return new URL(value).origin === self.location.origin; } catch { return false; } };
 
@@ -13,7 +13,7 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(caches.keys().then((keys) => Promise.all(
-    keys.filter((key) => key.startsWith('castaminofen-shell-') && key !== SHELL_CACHE).map((key) => caches.delete(key))
+    keys.filter((key) => (key.startsWith('castaminofen-shell-') || key.startsWith('castaminofen-pages-') || key.startsWith('castaminofen-static-')) && key !== SHELL_CACHE && key !== PAGE_CACHE && key !== STATIC_CACHE).map((key) => caches.delete(key))
   )).then(() => self.clients.claim()));
 });
 
@@ -61,7 +61,10 @@ self.addEventListener('message', (event) => {
       await cache.put(url.toString(), cachedResponse);
       port.postMessage({ ok: true, loaded: blob.size, total: blob.size });
     } catch (error) {
-      port.postMessage({ ok: false, error: error instanceof Error ? error.message : 'Offline download failed.' });
+      const message = error instanceof Error && /quota|storage/i.test(error.name + error.message)
+        ? 'Device storage is full. Remove an offline download and try again.'
+        : error instanceof Error ? error.message : 'Offline download failed.';
+      port.postMessage({ ok: false, error: message });
     }
   })());
 });
@@ -72,8 +75,11 @@ self.addEventListener('fetch', (event) => {
   if (request.destination === 'audio') {
     event.respondWith((async () => {
       const cache = await caches.open(AUDIO_CACHE);
-      const cached = await cache.match(request.url);
+      const url = new URL(request.url);
+      const offlineUrl = url.pathname === '/__offline_audio__' ? url.searchParams.get('url') : null;
+      const cached = await cache.match(offlineUrl ?? request.url);
       if (cached) return cached;
+      if (offlineUrl) return Response.error();
       return fetch(request);
     })());
     return;

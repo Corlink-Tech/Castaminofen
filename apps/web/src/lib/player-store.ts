@@ -3,12 +3,13 @@
 import { create } from 'zustand';
 import { authenticatedRequest } from '@/lib/auth-api';
 import { useAuthStore } from '@/lib/auth-store';
-import { isEpisodeAvailableOffline } from '@/lib/offline-audio';
+import { getOfflineAudioUrl, isEpisodeAvailableOffline } from '@/lib/offline-audio';
 import { resolveNextIndex, resolvePrevIndex, shuffleKeepingCurrent, type RepeatMode } from '@/lib/player-queue';
 import { getContinuousListenDelta, getResumePosition } from '@/lib/player-progress';
 
 const API = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api/v1').replace(/\/$/, '');
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+const LOCAL_PROGRESS_KEY = 'castaminofen.playerProgress.v1';
 
 export type PlayerStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'buffering' | 'ended' | 'error';
 
@@ -94,7 +95,38 @@ function getAudio(): HTMLAudioElement | null {
     audio = new Audio();
     audio.preload = 'metadata';
   }
+
   return audio;
+}
+
+type LocalProgressSnapshot = { positionSeconds: number; durationSeconds?: number; updatedAt?: string };
+
+function readLocalProgressSnapshot(episodeId: string): LocalProgressSnapshot | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const value = JSON.parse(localStorage.getItem(LOCAL_PROGRESS_KEY) ?? '{}') as Record<string, LocalProgressSnapshot>;
+    const snapshot = value[episodeId];
+    return snapshot && typeof snapshot.positionSeconds === 'number' && Number.isFinite(snapshot.positionSeconds)
+      ? { ...snapshot, positionSeconds: Math.max(0, snapshot.positionSeconds) }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLocalProgress(episodeId: string): number {
+  return readLocalProgressSnapshot(episodeId)?.positionSeconds ?? 0;
+}
+
+function writeLocalProgress(episodeId: string, positionSeconds: number, durationSeconds?: number): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const value = JSON.parse(localStorage.getItem(LOCAL_PROGRESS_KEY) ?? '{}') as Record<string, unknown>;
+    value[episodeId] = { positionSeconds, durationSeconds, updatedAt: new Date().toISOString() };
+    localStorage.setItem(LOCAL_PROGRESS_KEY, JSON.stringify(value));
+  } catch {
+    // Playback remains usable when local progress storage is unavailable.
+  }
 }
 
 function persistPrefs(partial: { volume?: number; playbackRate?: number; repeat?: RepeatMode }) {
@@ -129,7 +161,7 @@ async function saveProgress(force = false): Promise<void> {
   const el = audio;
   const track = usePlayerStore.getState().track;
   const token = useAuthStore.getState().accessToken;
-  if (!el || !track || !token || !Number.isFinite(el.currentTime)) return;
+  if (!el || !track || !Number.isFinite(el.currentTime)) return;
 
   const episodeId = track.id;
   const second = Math.max(0, Math.floor(el.currentTime));
@@ -154,6 +186,11 @@ async function saveProgress(force = false): Promise<void> {
   const listenedToSend = Math.min(60, Math.floor(pendingListened));
   const duration = Number.isFinite(el.duration) ? Math.floor(el.duration) : track.durationSeconds;
   const task = (async () => {
+    writeLocalProgress(episodeId, second, typeof duration === 'number' ? duration : undefined);
+    if (!token) {
+      lastSavedPosition.set(episodeId, second);
+      return;
+    }
     await authenticatedRequest('/listener/progress', {
       method: 'POST',
       body: JSON.stringify({
@@ -178,16 +215,47 @@ async function saveProgress(force = false): Promise<void> {
 
 async function restoreProgress(episodeId: string, fallbackDuration?: number | null): Promise<number> {
   const token = useAuthStore.getState().accessToken;
-  if (!token) return 0;
+  const local = readLocalProgressSnapshot(episodeId);
+  if (!token) return local?.positionSeconds ?? 0;
   try {
     const row = await authenticatedRequest<{
       positionSeconds: number;
       durationSeconds?: number | null;
       completedAt?: string | null;
+      lastPlayedAt?: string | null;
     } | null>(`/listener/progress/${episodeId}`);
+    if (!row) {
+      if (local) {
+        await authenticatedRequest('/listener/progress', {
+          method: 'POST',
+          body: JSON.stringify({
+            episodeId,
+            positionSeconds: local.positionSeconds,
+            ...(local.durationSeconds ? { durationSeconds: local.durationSeconds } : {}),
+            listenedSeconds: 0
+          })
+        });
+        return getResumePosition({ positionSeconds: local.positionSeconds, durationSeconds: local.durationSeconds ?? null }, fallbackDuration);
+      }
+      return 0;
+    }
+    const localAt = local?.updatedAt ? Date.parse(local.updatedAt) : NaN;
+    const serverAt = row.lastPlayedAt ? Date.parse(row.lastPlayedAt) : NaN;
+    if (local && Number.isFinite(localAt) && Number.isFinite(serverAt) && localAt > serverAt) {
+      await authenticatedRequest('/listener/progress', {
+        method: 'POST',
+        body: JSON.stringify({
+          episodeId,
+          positionSeconds: local.positionSeconds,
+          ...(local.durationSeconds ? { durationSeconds: local.durationSeconds } : {}),
+          listenedSeconds: 0
+        })
+      });
+      return getResumePosition({ positionSeconds: local.positionSeconds, durationSeconds: local.durationSeconds ?? null }, fallbackDuration);
+    }
     return getResumePosition(row, fallbackDuration);
   } catch {
-    return 0;
+    return readLocalProgress(episodeId);
   }
 }
 
@@ -199,7 +267,8 @@ function isCurrentAudioSource(el: HTMLAudioElement, track: PlayerTrack | null): 
   if (!track || typeof window === 'undefined') return false;
   try {
     const expected = new URL(track.audioUrl, window.location.href).href;
-    return el.src === expected;
+    const offlineExpected = new URL(getOfflineAudioUrl(track.audioUrl), window.location.href).href;
+    return el.src === expected || el.src === offlineExpected;
   } catch {
     return el.src === track.audioUrl;
   }
@@ -553,7 +622,12 @@ export const usePlayerStore = create<PlayerState & PlayerActions>((set, get) => 
     // A cached CORS response is replayed by the service worker for an anonymous media request.
     // Uncached sources retain the browser's default cross-origin media behavior.
     el.crossOrigin = offlineAvailable ? 'anonymous' : null;
-    el.src = track.audioUrl;
+    const offlineUrl = offlineAvailable ? getOfflineAudioUrl(track.audioUrl) : track.audioUrl;
+    if (!offlineAvailable && typeof navigator !== 'undefined' && !navigator.onLine) {
+      set({ status: 'error', error: 'This episode is not available as a complete offline download.' });
+      return;
+    }
+    el.src = offlineUrl;
     el.playbackRate = get().playbackRate;
     el.volume = get().muted ? 0 : get().volume;
     el.load();
