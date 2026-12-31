@@ -193,6 +193,10 @@ export function GlobalPlayer({ locale }: { locale: 'en' | 'fa' }) {
     if (user) void usePlayerStore.getState().syncCurrentProgress();
   }, [user?.id]);
 
+  useEffect(() => {
+    void usePlayerStore.getState().restorePersistedState();
+  }, []);
+
   const playing = status === 'playing' || status === 'buffering';
   const busy = status === 'loading' || status === 'buffering';
 

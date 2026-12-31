@@ -78,7 +78,23 @@ self.addEventListener('fetch', (event) => {
       const url = new URL(request.url);
       const offlineUrl = url.pathname === '/__offline_audio__' ? url.searchParams.get('url') : null;
       const cached = await cache.match(offlineUrl ?? request.url);
-      if (cached) return cached;
+      if (cached) {
+        const range = request.headers.get('range');
+        if (!range) return cached;
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+        const size = Number(cached.headers.get('content-length') || 0);
+        if (!match || !size) return cached;
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return cached;
+        const blob = await cached.blob();
+        const slice = blob.slice(start, end + 1);
+        const headers = new Headers(cached.headers);
+        headers.set('content-range', `bytes ${start}-${end}/${size}`);
+        headers.set('content-length', String(slice.size));
+        headers.set('accept-ranges', 'bytes');
+        return new Response(slice, { status: 206, statusText: 'Partial Content', headers });
+      }
       if (offlineUrl) return Response.error();
       return fetch(request);
     })());
@@ -98,7 +114,7 @@ self.addEventListener('fetch', (event) => {
         return response;
       } catch {
         if (!privateRoute) {
-          const exact = await cache.match(request);
+          const exact = await caches.match(request);
           if (exact) return exact;
           const localePath = url.pathname.replace(/\/$/, '');
           const candidates = await cache.keys();

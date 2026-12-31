@@ -10,6 +10,7 @@ import { getContinuousListenDelta, getResumePosition } from '@/lib/player-progre
 const API = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api/v1').replace(/\/$/, '');
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 const LOCAL_PROGRESS_KEY = 'castaminofen.playerProgress.v1';
+const PLAYER_STATE_KEY = 'castaminofen.playerState.v1';
 
 export type PlayerStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'buffering' | 'ended' | 'error';
 
@@ -58,6 +59,7 @@ type PlayerActions = {
   loadTrack: (track: PlayerTrack, options?: { autoplay?: boolean; queue?: PlayerTrack[]; startAtSeconds?: number }) => Promise<void>;
   playById: (episodeId: string, hint?: Partial<PlayerTrack>) => Promise<void>;
   syncCurrentProgress: () => Promise<void>;
+  restorePersistedState: () => Promise<void>;
   setExpanded: (expanded: boolean) => void;
   dismiss: () => void;
   setRepeat: (repeat: RepeatMode) => void;
@@ -154,6 +156,62 @@ function readPrefs() {
     };
   } catch {
     return { volume: 1, playbackRate: 1, repeat: 'off' as RepeatMode };
+  }
+}
+
+type PersistedPlayerState = {
+    track: PlayerTrack | null;
+    queue: PlayerTrack[];
+    queueIndex: number;
+    currentTime: number;
+    repeat: RepeatMode;
+    shuffle: boolean;
+    playbackRate: number;
+};
+
+function isPlayerTrack(value: unknown): value is PlayerTrack {
+    if (!value || typeof value !== 'object') return false;
+    const track = value as Partial<PlayerTrack>;
+    return typeof track.id === 'string' && typeof track.title === 'string'
+      && typeof track.podcastTitle === 'string' && typeof track.podcastSlug === 'string'
+      && typeof track.audioUrl === 'string';
+}
+
+function readPersistedPlayerState(): PersistedPlayerState | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(PLAYER_STATE_KEY) ?? 'null') as Partial<PersistedPlayerState> | null;
+      if (!parsed || !isPlayerTrack(parsed.track)) return null;
+      const queue = Array.isArray(parsed.queue) ? parsed.queue.filter(isPlayerTrack) : [];
+      return {
+        track: parsed.track,
+        queue: queue.some((item) => item.id === parsed.track?.id) ? queue : [parsed.track, ...queue],
+        queueIndex: typeof parsed.queueIndex === 'number' && Number.isFinite(parsed.queueIndex) ? Math.max(0, Math.floor(parsed.queueIndex)) : 0,
+        currentTime: typeof parsed.currentTime === 'number' && Number.isFinite(parsed.currentTime) ? Math.max(0, parsed.currentTime) : 0,
+        repeat: parsed.repeat === 'one' || parsed.repeat === 'all' ? parsed.repeat : 'off',
+        shuffle: parsed.shuffle === true,
+        playbackRate: typeof parsed.playbackRate === 'number' && Number.isFinite(parsed.playbackRate) ? parsed.playbackRate : 1
+      };
+    } catch {
+      return null;
+}
+  }
+
+function persistPlayerState(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const state = usePlayerStore.getState();
+      localStorage.setItem(PLAYER_STATE_KEY, JSON.stringify({
+        track: state.track,
+        queue: state.queue,
+        queueIndex: state.queueIndex,
+        currentTime: state.currentTime,
+        repeat: state.repeat,
+        shuffle: state.shuffle,
+        playbackRate: state.playbackRate
+      }));
+    } catch {
+      // Playback remains usable when player state storage is unavailable.
   }
 }
 
@@ -481,22 +539,23 @@ async function fetchPodcastQueue(slug: string, fallback: PlayerTrack): Promise<P
 }
 
 const prefs = typeof window === 'undefined' ? { volume: 1, playbackRate: 1, repeat: 'off' as RepeatMode } : readPrefs();
+const persistedPlayer = typeof window === 'undefined' ? null : readPersistedPlayerState();
 
 export const usePlayerStore = create<PlayerState & PlayerActions>((set, get) => ({
-  track: null,
-  queue: [],
-  queueIndex: 0,
+  track: persistedPlayer?.track ?? null,
+  queue: persistedPlayer?.queue ?? [],
+  queueIndex: persistedPlayer?.queueIndex ?? 0,
   status: 'idle',
-  currentTime: 0,
+  currentTime: persistedPlayer?.currentTime ?? 0,
   duration: 0,
   buffered: 0,
   error: null,
   expanded: false,
   dismissed: false,
   queueOpen: false,
-  repeat: prefs.repeat,
-  shuffle: false,
-  playbackRate: prefs.playbackRate,
+  repeat: persistedPlayer?.repeat ?? prefs.repeat,
+  shuffle: persistedPlayer?.shuffle ?? false,
+  playbackRate: persistedPlayer?.playbackRate ?? prefs.playbackRate,
   volume: prefs.volume,
   muted: false,
   sleepUntil: null,
@@ -663,6 +722,17 @@ export const usePlayerStore = create<PlayerState & PlayerActions>((set, get) => 
       set({ currentTime: position });
       lastObservedTime.set(track.id, position);
     }
+  },
+  restorePersistedState: async () => {
+    const state = get();
+    if (!state.track) return;
+    writeLocalProgress(state.track.id, state.currentTime, state.duration || state.track.durationSeconds || undefined);
+    const position = await restoreProgress(state.track.id, state.track.durationSeconds);
+    await get().loadTrack(state.track, {
+      queue: state.queue,
+      autoplay: false,
+      startAtSeconds: position
+    });
   },
   playById: async (episodeId, hint) => {
     const lookupGeneration = ++episodeLookupGeneration;
@@ -836,3 +906,4 @@ export const usePlayerStore = create<PlayerState & PlayerActions>((set, get) => 
 }));
 
 export const PLAYBACK_RATES = RATES;
+usePlayerStore.subscribe(() => persistPlayerState());

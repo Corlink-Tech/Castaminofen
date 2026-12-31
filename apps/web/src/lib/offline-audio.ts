@@ -22,7 +22,15 @@ function readIndex(): OfflineEpisode[] {
   if (typeof localStorage === 'undefined') return [];
   try {
     const value = JSON.parse(localStorage.getItem(OFFLINE_INDEX) ?? '[]') as unknown;
-    return Array.isArray(value) ? value.filter((item): item is OfflineEpisode => Boolean(item && typeof item === 'object' && typeof (item as OfflineEpisode).id === 'string' && typeof (item as OfflineEpisode).audioUrl === 'string')) : [];
+    return Array.isArray(value) ? value.filter((item): item is OfflineEpisode => Boolean(
+      item && typeof item === 'object'
+      && typeof (item as OfflineEpisode).id === 'string'
+      && typeof (item as OfflineEpisode).title === 'string'
+      && typeof (item as OfflineEpisode).podcastTitle === 'string'
+      && typeof (item as OfflineEpisode).podcastSlug === 'string'
+      && typeof (item as OfflineEpisode).audioUrl === 'string'
+      && typeof (item as OfflineEpisode).savedAt === 'string'
+    )) : [];
   } catch { return []; }
 }
 
@@ -93,14 +101,9 @@ export async function isEpisodeAvailableOffline(url: string): Promise<boolean> {
   const index = readIndex();
   const item = index.find((entry) => entry.audioUrl === url);
   if (!item) return false;
-  if (item.complete === false) return false;
-  if (typeof item.byteSize === 'number' && item.byteSize > 0) {
-    return item.byteSize === headerSize ? verifyOfflineAudio(url) : false;
-  }
-  await enqueueIndexWrite((entries) => entries.map((entry) => entry.audioUrl === url
-    ? { ...entry, complete: true, byteSize: headerSize, savedAt: entry.savedAt || new Date().toISOString() }
-    : entry));
-  return verifyOfflineAudio(url);
+  if (item.complete !== true) return false;
+  if (typeof item.byteSize !== 'number' || !Number.isFinite(item.byteSize) || item.byteSize <= 0) return false;
+  return item.byteSize === headerSize ? verifyOfflineAudio(url) : false;
 }
 
 async function verifyOfflineAudio(url: string): Promise<boolean> {
@@ -132,7 +135,7 @@ async function verifyOfflineAudio(url: string): Promise<boolean> {
 }
 
 export function listOfflineEpisodes(): OfflineEpisode[] {
-  return readIndex().filter((item) => item.complete !== false);
+  return readIndex().filter((item) => item.complete === true);
 }
 
 export async function listValidOfflineEpisodes(): Promise<OfflineEpisode[]> {

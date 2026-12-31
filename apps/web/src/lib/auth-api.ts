@@ -70,7 +70,7 @@ export function restoreSession(): Promise<void> {
     useAuthStore.getState().setOnlineUser(user);
   } catch (error) {
     const persisted = readPersistedOfflineUser();
-    if (isNetworkFailure(error) || (error instanceof ApiRequestError && [502, 503, 504].includes(error.status))) {
+    if (isNetworkFailure(error) || (error instanceof ApiRequestError && [500, 502, 503, 504].includes(error.status))) {
       if (persisted) useAuthStore.getState().setOfflineRestoredUser(persisted);
       else useAuthStore.getState().clear();
     } else if (error instanceof ApiRequestError && (error.status === 401 || error.status === 403)) {
